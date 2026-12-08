@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пояснювач помилок Python</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify/dist/purify.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 0 auto; padding: 24px; color: #1d1d1f; background: #fafaf8; }
+  h1 { margin: 0 0 4px; font-size: 1.6rem; }
+  .sub { color: #6b6b6b; margin: 0 0 16px; }
+  .status { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; margin-bottom: 16px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #bbb; }
+  .dot.ok { background: #2e9e5b; } .dot.bad { background: #d64545; }
+  label { display: block; font-weight: 600; margin: 12px 0 6px; }
+  textarea { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: .9rem; padding: 10px; border: 1px solid #ccc; border-radius: 8px; resize: vertical; }
+  .buttons { display: flex; gap: 8px; margin-top: 12px; }
+  button { padding: 10px 18px; border: 0; border-radius: 8px; font-size: 1rem; cursor: pointer; }
+  #run { background: #2a78d6; color: #fff; } #run:disabled { background: #9bbbe3; cursor: default; }
+  #stop { background: #e6e6e6; display: none; }
+  #out { margin-top: 20px; padding: 16px; background: #fff; border: 1px solid #e3e3e3; border-radius: 8px; min-height: 60px; display: none; }
+  #out pre { background: #f3f3f1; padding: 10px; border-radius: 6px; overflow-x: auto; }
+  .waiting { color: #6b6b6b; font-style: italic; }
+  .msg { margin-top: 12px; padding: 10px 14px; border-radius: 8px; }
+  .msg.error { background: #fdecec; color: #9b1c1c; }
+  .msg.warn { background: #fff6e0; color: #7a5300; }
+  .stats { margin-top: 8px; color: #6b6b6b; font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>Пояснювач помилок Python</h1>
+<p class="sub">Вставте traceback — локальна модель пояснить, що сталося, чому і як виправити.</p>
+<div class="status"><span class="dot" id="dot"></span><span id="statusText">Перевіряю з'єднання з моделлю…</span></div>
+
+<label for="tb">Traceback або текст помилки *</label>
+<textarea id="tb" rows="8" placeholder="Traceback (most recent call last): ..."></textarea>
+<label for="code">Код (необов'язково)</label>
+<textarea id="code" rows="6" placeholder="def average(grades): ..."></textarea>
+
+<div class="buttons">
+  <button id="run">Пояснити</button>
+  <button id="stop">Зупинити</button>
+</div>
+
+<div id="out"></div>
+<div id="messages"></div>
+<div class="stats" id="stats"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let controller = null;
+
+function render(md) {
+  if (window.marked && window.DOMPurify) return DOMPurify.sanitize(marked.parse(md));
+  const div = document.createElement("div"); div.textContent = md;
+  return `<pre style="white-space:pre-wrap">${div.innerHTML}</pre>`;
+}
+
+function message(kind, text) {
+  const div = document.createElement("div");
+  div.className = `msg ${kind}`; div.textContent = text;
+  $("messages").appendChild(div);
+}
+
+async function checkHealth() {
+  try {
+    const r = await fetch("/api/health");
+    const d = await r.json();
+    $("dot").className = "dot " + (d.ok ? "ok" : "bad");
+    $("statusText").textContent = d.message;
+  } catch {
+    $("dot").className = "dot bad";
+    $("statusText").textContent = "Бекенд застосунку не відповідає.";
+  }
+}
+
+function setBusy(busy) {
+  $("run").disabled = busy;
+  $("run").textContent = busy ? "Генерую…" : "Пояснити";
+  $("stop").style.display = busy ? "inline-block" : "none";
+}
+
+async function explain() {
+  $("messages").innerHTML = ""; $("stats").textContent = "";
+  $("out").style.display = "block";
+  $("out").innerHTML = '<p class="waiting">Модель аналізує помилку…</p>';
+  setBusy(true);
+  controller = new AbortController();
+  let text = "";
+
+  try {
+    const r = await fetch("/api/explain", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ traceback: $("tb").value, code: $("code").value }),
+      signal: controller.signal,
+    });
+    if (!r.ok) throw new Error(`Бекенд повернув помилку ${r.status}`);
+
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "token") {
+          text += ev.text;
+          $("out").innerHTML = render(text);
+        } else if (ev.type === "error") {
+          if (!text) $("out").style.display = "none";
+          message("error", ev.message);
+        } else if (ev.type === "done") {
+          ev.warnings.forEach(w => message("warn", w));
+          $("stats").textContent = `${ev.tokens ?? "?"} токенів · ${ev.seconds} с`;
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") message("warn", "Генерацію зупинено.");
+    else message("error", `З'єднання перервано: ${e.message}. Перевірте, що застосунок запущено.`);
+    if (!text) $("out").style.display = "none";
+  } finally {
+    setBusy(false);
+    controller = null;
+    checkHealth();
+  }
+}
+
+$("run").onclick = explain;
+$("stop").onclick = () => controller?.abort();
+$("tb").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) explain(); });
+checkHealth();
+setInterval(() => { if (!$("dot").classList.contains("ok")) checkHealth(); }, 3000);
+</script>
+</body>
+</html>
